@@ -6,15 +6,13 @@ import logging.handlers
 import socket
 import requests
 from threading import Lock, Thread, Event
-from selenium import webdriver
-from selenium.webdriver.chrome.service import Service
-from selenium.webdriver.chrome.options import Options
+from playwright.sync_api import sync_playwright, Browser, Page
 from PIL import Image
 from io import BytesIO
 from flask import Flask
 from dotenv import load_dotenv
 from lib.waveshare_epd import epd7in5_V2
-from selenium.common.exceptions import WebDriverException, TimeoutException  
+# Playwright exceptions will be caught as generic Exception  
 import signal
 import psutil
 from waitress import serve
@@ -41,7 +39,9 @@ logging.basicConfig(level=logging.INFO,
 
 app = Flask(__name__)
 shutdown_event = Event()  # Event to signal shutdown across threads
+playwright = None  # Playwright instance
 browser = None  # Persistent browser instance to keep it open continuously
+browser_context = None  # Browser context for managing pages
 
 def log_open_fds(context=""):
     """Log the current number of open file descriptors with a context."""
@@ -68,7 +68,7 @@ use_second_flag = False
 update_lock = Lock()
 
 # Update intervals in seconds
-quick_update_interval = 15  # 15 seconds
+quick_update_interval = 5  # 5 seconds for faster refresh
 full_update_interval = 60 * 60  # 60 minutes
 last_quick_update = time.time()
 last_full_update = time.time()
@@ -117,17 +117,36 @@ def cleanup():
     except Exception as e:
         logging.error("Error during display cleanup: %s", e)
     finally:
-        global browser
-        # Zamknij przeglądarkę jeśli istnieje
+        global browser, browser_context, playwright
+        # Close Playwright browser resources
+        if browser_context is not None:
+            try:
+                logging.info("Closing browser context during cleanup")
+                browser_context.close()
+            except Exception as e:
+                logging.warning("Error closing browser context: %s", e)
+            finally:
+                browser_context = None
+        
         if browser is not None:
             try:
                 logging.info("Closing browser during cleanup")
-                browser.quit()
+                browser.close()
             except Exception as e:
                 logging.warning("Error closing browser: %s", e)
             finally:
-                browser = None  # Zresetuj przeglądarkę
-        # Zamknij sesję requests
+                browser = None
+        
+        if playwright is not None:
+            try:
+                logging.info("Stopping Playwright during cleanup")
+                playwright.stop()
+            except Exception as e:
+                logging.warning("Error stopping Playwright: %s", e)
+            finally:
+                playwright = None
+        
+        # Close requests session
         try:
             session.close()
             logging.info("Requests session closed")
@@ -158,38 +177,111 @@ def check_website():
         return False
 
 def get_browser():
-    """Initialize and return a singleton instance of the Selenium WebDriver."""
-    global browser
-    if browser is not None:
+    """Initialize and return a singleton instance of Playwright browser and page."""
+    global playwright, browser, browser_context
+    
+    if browser is not None and browser_context is not None:
         try:
-            # Sprawdź czy przeglądarka jest jeszcze aktywna
-            browser.current_url  # Proste sprawdzenie statusu
-            return browser
+            # Check if browser is still alive
+            if browser.is_connected():
+                return browser_context
         except Exception as e:
             logging.warning("Browser session invalid, reinitializing: %s", e)
             browser = None
+            browser_context = None
+            playwright = None
 
-    logging.info("Initializing browser")
+    logging.info("Initializing browser with Playwright")
     log_open_fds("get_browser - start")
     try:
-        chrome_options = Options()
-        chrome_options.add_argument("--headless")
-        chrome_options.add_argument("--disable-gpu")
-        chrome_options.add_argument("--no-sandbox")
-        chrome_options.add_argument("--window-size=800,525")
-        chrome_options.add_argument("--ignore-certificate-errors")
-        service = Service('/usr/bin/chromedriver')
-        browser = webdriver.Chrome(service=service, options=chrome_options)
-        browser.set_page_load_timeout(30)  # Ustaw timeout
-        logging.info("Browser initialized successfully")
-    except WebDriverException as e:
-        logging.error("Failed to initialize browser: %s", e)
+        # Check if we're already in an asyncio loop (causes conflicts with sync API)
+        import asyncio
+        try:
+            loop = asyncio.get_running_loop()
+            logging.error("Cannot use Playwright sync API inside running asyncio loop. Resetting...")
+            # Close the loop if it exists
+            if loop and loop.is_running():
+                loop.stop()
+            playwright = None
+            browser = None
+            browser_context = None
+            log_open_fds("get_browser - end")
+            return None
+        except RuntimeError:
+            # No running loop - this is good, we can proceed
+            pass
+        
+        logging.info("Starting Playwright...")
+        playwright = sync_playwright().start()
+        
+        logging.info("Launching Chromium with memory optimizations for Raspberry Pi...")
+        browser = playwright.chromium.launch(
+            headless=True,
+            args=[
+                '--no-sandbox',
+                '--disable-gpu',
+                '--disable-dev-shm-usage',  # Critical for low RAM
+                '--single-process',  # Run in single process mode
+                '--disable-software-rasterizer',
+                '--disable-extensions',
+                '--disable-plugins',
+                '--disable-background-networking',
+                '--disable-background-timer-throttling',
+                '--disable-backgrounding-occluded-windows',
+                '--disable-breakpad',
+                '--disable-component-extensions-with-background-pages',
+                '--disable-features=TranslateUI,BlinkGenPropertyTrees',
+                '--disable-ipc-flooding-protection',
+                '--disable-renderer-backgrounding',
+                '--metrics-recording-only',
+                '--mute-audio',
+                '--no-first-run',
+                '--disable-crash-reporter',
+                '--disable-in-process-stack-traces',
+                '--disable-logging',
+                '--log-level=3',
+                '--disable-javascript-harmony-shipping',
+            ],
+            # Use Playwright's bundled Chromium (more stable than system chromium)
+            timeout=120000,  # 2 minute timeout for browser launch
+        )
+        
+        logging.info("Creating browser context...")
+        browser_context = browser.new_context(
+            viewport={'width': 800, 'height': 480},  # 7.5inch e-Paper V2: 800×480
+            ignore_https_errors=True,
+        )
+        
+        # Don't set default timeout - let operations use their own timeouts
+        logging.info("Browser initialized successfully with Playwright")
+    except Exception as e:
+        logging.error("Failed to initialize browser with Playwright: %s", e)
+        # Clean up on failure
+        if browser_context:
+            try:
+                browser_context.close()
+            except:
+                pass
+        if browser:
+            try:
+                browser.close()
+            except:
+                pass
+        if playwright:
+            try:
+                playwright.stop()
+            except:
+                pass
         browser = None
-    log_open_fds("get_browser - end")
-    return browser
+        browser_context = None
+        playwright = None
+    finally:
+        log_open_fds("get_browser - end")
+    return browser_context
 
-# Initialize browser once at startup
-browser = get_browser()
+# Browser will be initialized lazily when first needed (not at startup)
+# This prevents blocking during startup on slow systems like Raspberry Pi
+logging.info("Browser will be initialized on first use (lazy initialization)")
 
 def get_local_ip():
     """Retrieve the local IP address of the machine."""
@@ -276,7 +368,7 @@ def periodic_cloudflare_update():
     log_open_fds("periodic_cloudflare_update - end")
 
 def capture_and_display(full_refresh=False):
-    global display_initialized, second_screen_view, use_second_flag, browser
+    global display_initialized, second_screen_view, use_second_flag, browser_context, browser, playwright
     if shutdown_event.is_set():
         return
 
@@ -300,21 +392,36 @@ def capture_and_display(full_refresh=False):
     retry_count = 0
 
     while retry_count < max_retries:
-        screenshot_io = None  # Inicjalizacja zmiennej
-        image = None  # Inicjalizacja zmiennej
+        screenshot_io = None
+        image = None
+        page = None
         try:
             logging.info("Refreshing page content for screenshot capture")
             
-            # Sprawdź i zainicjuj przeglądarkę jeśli potrzebna
-            if browser is None:
-                browser = get_browser()
-                if browser is None:
-                    raise RuntimeError("Browser initialization failed")
+            # Get browser context (initializes if needed)
+            context = get_browser()
+            if context is None:
+                raise RuntimeError("Browser initialization failed")
             
-            browser.set_page_load_timeout(30)  # Ustaw timeout na 30 sekund
-            browser.get(url)
-
-            screenshot = browser.get_screenshot_as_png()
+            # Verify browser is still connected
+            if browser is None or not browser.is_connected():
+                logging.warning("Browser disconnected, reinitializing...")
+                browser_context = None
+                context = get_browser()
+                if context is None:
+                    raise RuntimeError("Browser reinitialization failed")
+            
+            # Create a new page for this screenshot
+            logging.info("Creating new page...")
+            page = context.new_page()
+            
+            # Navigate to URL with longer timeout for Raspberry Pi
+            logging.info(f"Navigating to {url}...")
+            page.goto(url, timeout=120000, wait_until="networkidle")  # 2 minutes timeout
+            
+            # Take screenshot
+            logging.info("Taking screenshot...")
+            screenshot = page.screenshot(type='png', full_page=False)
             screenshot_io = BytesIO(screenshot)
             image = Image.open(screenshot_io).convert('L')
             image = image.resize((epd.width, epd.height))
@@ -330,38 +437,58 @@ def capture_and_display(full_refresh=False):
                 epd.sleep()
 
             logging.info("Display updated with %s refresh", "full" if full_refresh else "partial")
-            break  # Sukces - wyjdź z pętli
-
-        except TimeoutException as e:
-            logging.error("Page load timeout: %s", e)
-            retry_count += 1
-            logging.info("Restarting browser due to timeout (attempt %d/%d)", retry_count, max_retries)
-            try:
-                if browser:
-                    browser.quit()
-            except Exception as e:
-                logging.warning("Error closing browser: %s", e)
-            browser = None
+            
+            # Close page immediately after success to prevent FD leak
+            if page is not None:
+                try:
+                    page.close()
+                    page = None  # Mark as closed
+                    logging.info("Page closed successfully")
+                except Exception as e:
+                    logging.warning("Error closing page after success: %s", e)
+            
+            break  # Success - exit retry loop
 
         except Exception as e:
             logging.error("Error capturing and displaying: %s", e)
             retry_count += 1
-            logging.info("Restarting browser due to error (attempt %d/%d)", retry_count, max_retries)
-            try:
-                if browser:
-                    browser.quit()
-            except Exception as e:
-                logging.warning("Error closing browser: %s", e)
+            logging.info("Retrying after error (attempt %d/%d)", retry_count, max_retries)
+            
+            # On error, close browser and restart
+            if browser_context:
+                try:
+                    browser_context.close()
+                except:
+                    pass
+            if browser:
+                try:
+                    browser.close()
+                except:
+                    pass
+            if playwright:
+                try:
+                    playwright.stop()
+                except:
+                    pass
             browser = None
+            browser_context = None
+            playwright = None
 
         finally:
-            # Bezpieczne zamykanie zasobów
+            # Close the page we created
+            if page is not None:
+                try:
+                    page.close()
+                except Exception as e:
+                    logging.warning("Error closing page: %s", e)
+            
+            # Clean up image resources
             if image is not None:
                 image.close()
             if screenshot_io is not None:
                 screenshot_io.close()
             
-        time.sleep(5)  # Odczekaj przed ponowną próbą
+        time.sleep(5)  # Wait before retry
 
     log_open_fds("capture_and_display - end")
 
@@ -424,10 +551,42 @@ def start_flask_server():
 
 if __name__ == "__main__":
     def signal_handler(sig, frame):
-        logging.info("Received termination signal, shutting down...")
-        shutdown_event.set()
-        cleanup()
-        sys.exit(0)
+        logging.info("Received termination signal (Ctrl+C), shutting down...")
+        shutdown_event.set()  # Signal all threads to stop
+        
+        # Quick cleanup without blocking
+        try:
+            # Close Playwright first (most important)
+            global browser, browser_context, playwright
+            if browser_context:
+                try:
+                    browser_context.close()
+                except:
+                    pass
+            if browser:
+                try:
+                    browser.close()
+                except:
+                    pass
+            if playwright:
+                try:
+                    playwright.stop()
+                except:
+                    pass
+            
+            # Put display to sleep (skip epd.Clear() as it takes 4 seconds)
+            try:
+                epd.sleep()
+                epd7in5_V2.epdconfig.module_exit()
+            except:
+                pass
+            
+            logging.info("Quick cleanup completed")
+        except Exception as e:
+            logging.error("Error during quick cleanup: %s", e)
+        finally:
+            # Force exit immediately
+            os._exit(0)
 
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
