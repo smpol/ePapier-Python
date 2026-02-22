@@ -43,6 +43,15 @@ playwright = None  # Playwright instance
 browser = None  # Persistent browser instance to keep it open continuously
 browser_context = None  # Browser context for managing pages
 
+def has_running_asyncio_loop():
+    """Return True when called inside a thread with an active asyncio loop."""
+    try:
+        import asyncio
+        asyncio.get_running_loop()
+        return True
+    except RuntimeError:
+        return False
+
 def log_open_fds(context=""):
     """Log the current number of open file descriptors with a context."""
     try:
@@ -194,22 +203,10 @@ def get_browser():
     logging.info("Initializing browser with Playwright")
     log_open_fds("get_browser - start")
     try:
-        # Check if we're already in an asyncio loop (causes conflicts with sync API)
-        import asyncio
-        try:
-            loop = asyncio.get_running_loop()
-            logging.error("Cannot use Playwright sync API inside running asyncio loop. Resetting...")
-            # Close the loop if it exists
-            if loop and loop.is_running():
-                loop.stop()
-            playwright = None
-            browser = None
-            browser_context = None
-            log_open_fds("get_browser - end")
+        # Playwright sync API cannot run inside an active asyncio loop.
+        if has_running_asyncio_loop():
+            logging.error("Cannot use Playwright sync API inside running asyncio loop")
             return None
-        except RuntimeError:
-            # No running loop - this is good, we can proceed
-            pass
         
         logging.info("Starting Playwright...")
         playwright = sync_playwright().start()
@@ -368,6 +365,28 @@ def periodic_cloudflare_update():
     log_open_fds("periodic_cloudflare_update - end")
 
 def capture_and_display(full_refresh=False):
+    # Run Playwright sync API in a plain worker thread if current thread has asyncio loop.
+    if has_running_asyncio_loop():
+        logging.info("Detected running asyncio loop; delegating capture to worker thread")
+        thread_error = []
+
+        def _worker():
+            try:
+                _capture_and_display_impl(full_refresh=full_refresh)
+            except Exception as e:
+                thread_error.append(e)
+
+        worker = Thread(target=_worker, name="playwright-capture-worker")
+        worker.start()
+        worker.join()
+
+        if thread_error:
+            raise thread_error[0]
+        return
+
+    _capture_and_display_impl(full_refresh=full_refresh)
+
+def _capture_and_display_impl(full_refresh=False):
     global display_initialized, second_screen_view, use_second_flag, browser_context, browser, playwright
     if shutdown_event.is_set():
         return
