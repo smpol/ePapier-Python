@@ -43,6 +43,37 @@ playwright = None  # Playwright instance
 browser = None  # Persistent browser instance to keep it open continuously
 browser_context = None  # Browser context for managing pages
 
+def reset_browser_resources(reason=""):
+    """Safely close Playwright resources before clearing globals."""
+    global browser, browser_context, playwright
+
+    if reason:
+        logging.info("Resetting browser resources: %s", reason)
+
+    if browser_context is not None:
+        try:
+            browser_context.close()
+        except Exception as e:
+            logging.warning("Error closing browser context during reset: %s", e)
+        finally:
+            browser_context = None
+
+    if browser is not None:
+        try:
+            browser.close()
+        except Exception as e:
+            logging.warning("Error closing browser during reset: %s", e)
+        finally:
+            browser = None
+
+    if playwright is not None:
+        try:
+            playwright.stop()
+        except Exception as e:
+            logging.warning("Error stopping Playwright during reset: %s", e)
+        finally:
+            playwright = None
+
 def has_running_asyncio_loop():
     """Return True when called inside a thread with an active asyncio loop."""
     try:
@@ -126,34 +157,7 @@ def cleanup():
     except Exception as e:
         logging.error("Error during display cleanup: %s", e)
     finally:
-        global browser, browser_context, playwright
-        # Close Playwright browser resources
-        if browser_context is not None:
-            try:
-                logging.info("Closing browser context during cleanup")
-                browser_context.close()
-            except Exception as e:
-                logging.warning("Error closing browser context: %s", e)
-            finally:
-                browser_context = None
-        
-        if browser is not None:
-            try:
-                logging.info("Closing browser during cleanup")
-                browser.close()
-            except Exception as e:
-                logging.warning("Error closing browser: %s", e)
-            finally:
-                browser = None
-        
-        if playwright is not None:
-            try:
-                logging.info("Stopping Playwright during cleanup")
-                playwright.stop()
-            except Exception as e:
-                logging.warning("Error stopping Playwright: %s", e)
-            finally:
-                playwright = None
+        reset_browser_resources("cleanup")
         
         # Close requests session
         try:
@@ -196,9 +200,7 @@ def get_browser():
                 return browser_context
         except Exception as e:
             logging.warning("Browser session invalid, reinitializing: %s", e)
-            browser = None
-            browser_context = None
-            playwright = None
+            reset_browser_resources("invalid browser session")
 
     logging.info("Initializing browser with Playwright")
     log_open_fds("get_browser - start")
@@ -254,24 +256,7 @@ def get_browser():
     except Exception as e:
         logging.error("Failed to initialize browser with Playwright: %s", e)
         # Clean up on failure
-        if browser_context:
-            try:
-                browser_context.close()
-            except:
-                pass
-        if browser:
-            try:
-                browser.close()
-            except:
-                pass
-        if playwright:
-            try:
-                playwright.stop()
-            except:
-                pass
-        browser = None
-        browser_context = None
-        playwright = None
+        reset_browser_resources("browser initialization failure")
     finally:
         log_open_fds("get_browser - end")
     return browser_context
@@ -425,7 +410,7 @@ def _capture_and_display_impl(full_refresh=False):
             # Verify browser is still connected
             if browser is None or not browser.is_connected():
                 logging.warning("Browser disconnected, reinitializing...")
-                browser_context = None
+                reset_browser_resources("browser disconnected")
                 context = get_browser()
                 if context is None:
                     raise RuntimeError("Browser reinitialization failed")
@@ -474,24 +459,7 @@ def _capture_and_display_impl(full_refresh=False):
             logging.info("Retrying after error (attempt %d/%d)", retry_count, max_retries)
             
             # On error, close browser and restart
-            if browser_context:
-                try:
-                    browser_context.close()
-                except:
-                    pass
-            if browser:
-                try:
-                    browser.close()
-                except:
-                    pass
-            if playwright:
-                try:
-                    playwright.stop()
-                except:
-                    pass
-            browser = None
-            browser_context = None
-            playwright = None
+            reset_browser_resources("capture error")
 
         finally:
             # Close the page we created
@@ -576,22 +544,7 @@ if __name__ == "__main__":
         # Quick cleanup without blocking
         try:
             # Close Playwright first (most important)
-            global browser, browser_context, playwright
-            if browser_context:
-                try:
-                    browser_context.close()
-                except:
-                    pass
-            if browser:
-                try:
-                    browser.close()
-                except:
-                    pass
-            if playwright:
-                try:
-                    playwright.stop()
-                except:
-                    pass
+            reset_browser_resources("signal handler")
             
             # Put display to sleep (skip epd.Clear() as it takes 4 seconds)
             try:
