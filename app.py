@@ -5,7 +5,8 @@ import logging
 import logging.handlers 
 import socket
 import requests
-from threading import Lock, Thread, Event
+from threading import Lock, Thread, Event, get_ident
+from queue import Queue, Empty
 from playwright.sync_api import sync_playwright, Browser, Page
 from PIL import Image
 from io import BytesIO
@@ -42,6 +43,10 @@ shutdown_event = Event()  # Event to signal shutdown across threads
 playwright = None  # Playwright instance
 browser = None  # Persistent browser instance to keep it open continuously
 browser_context = None  # Browser context for managing pages
+playwright_worker_thread = None
+playwright_worker_thread_id = None
+playwright_task_queue = None
+playwright_worker_lock = Lock()
 
 def reset_browser_resources(reason=""):
     """Safely close Playwright resources before clearing globals."""
@@ -73,6 +78,101 @@ def reset_browser_resources(reason=""):
             logging.warning("Error stopping Playwright during reset: %s", e)
         finally:
             playwright = None
+
+def _playwright_worker_loop():
+    """Run all Playwright sync API calls on one dedicated thread."""
+    global playwright_worker_thread_id
+    playwright_worker_thread_id = get_ident()
+    logging.info("Playwright worker thread started (id=%s)", playwright_worker_thread_id)
+
+    try:
+        while not shutdown_event.is_set():
+            try:
+                task = playwright_task_queue.get(timeout=0.5)
+            except Empty:
+                continue
+
+            if task is None:
+                break
+
+            error = None
+            try:
+                if task["kind"] == "capture":
+                    _capture_and_display_impl(full_refresh=task["full_refresh"])
+                elif task["kind"] == "reset":
+                    reset_browser_resources(task.get("reason", "worker reset"))
+            except Exception as e:
+                error = e
+            finally:
+                task["error"] = error
+                task["done"].set()
+    finally:
+        try:
+            reset_browser_resources("playwright worker exit")
+        except Exception as e:
+            logging.warning("Error during Playwright worker final cleanup: %s", e)
+        logging.info("Playwright worker thread exiting")
+
+def ensure_playwright_worker():
+    """Start the dedicated Playwright worker thread if it is not running."""
+    global playwright_worker_thread, playwright_task_queue
+    with playwright_worker_lock:
+        if playwright_worker_thread is not None and playwright_worker_thread.is_alive():
+            return
+
+        playwright_task_queue = Queue()
+        playwright_worker_thread = Thread(
+            target=_playwright_worker_loop,
+            name="playwright-worker",
+            daemon=True,
+        )
+        playwright_worker_thread.start()
+
+def _run_on_playwright_worker(kind, **kwargs):
+    """Execute a task on the dedicated Playwright worker thread and wait for completion."""
+    current_thread_id = get_ident()
+    if current_thread_id == playwright_worker_thread_id:
+        if kind == "capture":
+            return _capture_and_display_impl(full_refresh=kwargs.get("full_refresh", False))
+        if kind == "reset":
+            return reset_browser_resources(kwargs.get("reason", "worker reset (direct)"))
+        raise ValueError(f"Unknown worker task kind: {kind}")
+
+    ensure_playwright_worker()
+    done = Event()
+    task = {"kind": kind, "done": done, "error": None}
+    task.update(kwargs)
+    playwright_task_queue.put(task)
+    done.wait()
+    if task["error"] is not None:
+        raise task["error"]
+
+def stop_playwright_worker():
+    """Ask the worker to close Playwright resources on the owning thread and stop."""
+    global playwright_worker_thread, playwright_task_queue, playwright_worker_thread_id
+
+    with playwright_worker_lock:
+        worker = playwright_worker_thread
+        queue = playwright_task_queue
+
+    if worker is None:
+        return
+
+    if worker.is_alive() and get_ident() != playwright_worker_thread_id and queue is not None:
+        try:
+            _run_on_playwright_worker("reset", reason="worker shutdown")
+        except Exception as e:
+            logging.warning("Error resetting Playwright on worker shutdown: %s", e)
+        try:
+            queue.put(None)
+            worker.join(timeout=5)
+        except Exception as e:
+            logging.warning("Error stopping Playwright worker thread: %s", e)
+
+    with playwright_worker_lock:
+        playwright_worker_thread = None
+        playwright_task_queue = None
+        playwright_worker_thread_id = None
 
 def has_running_asyncio_loop():
     """Return True when called inside a thread with an active asyncio loop."""
@@ -157,7 +257,8 @@ def cleanup():
     except Exception as e:
         logging.error("Error during display cleanup: %s", e)
     finally:
-        reset_browser_resources("cleanup")
+        stop_playwright_worker()
+        reset_browser_resources("cleanup (fallback)")
         
         # Close requests session
         try:
@@ -350,26 +451,8 @@ def periodic_cloudflare_update():
     log_open_fds("periodic_cloudflare_update - end")
 
 def capture_and_display(full_refresh=False):
-    # Run Playwright sync API in a plain worker thread if current thread has asyncio loop.
-    if has_running_asyncio_loop():
-        logging.info("Detected running asyncio loop; delegating capture to worker thread")
-        thread_error = []
-
-        def _worker():
-            try:
-                _capture_and_display_impl(full_refresh=full_refresh)
-            except Exception as e:
-                thread_error.append(e)
-
-        worker = Thread(target=_worker, name="playwright-capture-worker")
-        worker.start()
-        worker.join()
-
-        if thread_error:
-            raise thread_error[0]
-        return
-
-    _capture_and_display_impl(full_refresh=full_refresh)
+    # Always run Playwright sync API on a single dedicated worker thread.
+    _run_on_playwright_worker("capture", full_refresh=full_refresh)
 
 def _capture_and_display_impl(full_refresh=False):
     global display_initialized, second_screen_view, use_second_flag, browser_context, browser, playwright
@@ -544,7 +627,8 @@ if __name__ == "__main__":
         # Quick cleanup without blocking
         try:
             # Close Playwright first (most important)
-            reset_browser_resources("signal handler")
+            stop_playwright_worker()
+            reset_browser_resources("signal handler (fallback)")
             
             # Put display to sleep (skip epd.Clear() as it takes 4 seconds)
             try:
