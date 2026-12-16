@@ -1,11 +1,9 @@
 Flask
 Pillow
+numpy
 requests
-Jetson.GPIO
-selenium
-webdriver-manager
 spidev
+gpiozero
 python-dotenv
-requests
 psutil
 waitress

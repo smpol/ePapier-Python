@@ -53,6 +53,8 @@ class RaspberryPi:
         import gpiozero
         
         self.SPI = spidev.SpiDev()
+        self._spi_open = False
+        self._spi_speed_hz = int(os.getenv("EPD_SPI_SPEED_HZ", "8000000"))
         self.GPIO_RST_PIN    = gpiozero.LED(self.RST_PIN)
         self.GPIO_DC_PIN     = gpiozero.LED(self.DC_PIN)
         # self.GPIO_CS_PIN     = gpiozero.LED(self.CS_PIN)
@@ -140,14 +142,20 @@ class RaspberryPi:
 
         else:
             # SPI device, bus = 0, device = 0
-            self.SPI.open(0, 0)
-            self.SPI.max_speed_hz = 4000000
+            if not self._spi_open:
+                self.SPI.open(0, 0)
+                self._spi_open = True
+            self.SPI.max_speed_hz = self._spi_speed_hz
             self.SPI.mode = 0b00
         return 0
 
     def module_exit(self, cleanup=False):
         logger.debug("spi end")
-        self.SPI.close()
+        if self._spi_open:
+            try:
+                self.SPI.close()
+            finally:
+                self._spi_open = False
 
         self.GPIO_RST_PIN.off()
         self.GPIO_DC_PIN.off()

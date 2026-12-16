@@ -29,6 +29,7 @@
 
 
 import logging
+import time
 from . import epdconfig
 
 # Display resolution
@@ -39,6 +40,11 @@ GRAY1  = 0xff #white
 GRAY2  = 0xC0
 GRAY3  = 0x80 #gray
 GRAY4  = 0x00 #Blackest
+
+_INV_TABLE = bytes(x ^ 0xFF for x in range(256))
+_BUFFER_SIZE = (EPD_WIDTH // 8) * EPD_HEIGHT
+_CLEAR_OLD = b'\xFF' * _BUFFER_SIZE
+_CLEAR_NEW = b'\x00' * _BUFFER_SIZE
 
 logger = logging.getLogger(__name__)
 
@@ -58,11 +64,11 @@ class EPD:
     # Hardware reset
     def reset(self):
         epdconfig.digital_write(self.reset_pin, 1)
-        epdconfig.delay_ms(20) 
+        epdconfig.delay_ms(20)
         epdconfig.digital_write(self.reset_pin, 0)
         epdconfig.delay_ms(2)
         epdconfig.digital_write(self.reset_pin, 1)
-        epdconfig.delay_ms(20)   
+        epdconfig.delay_ms(20)
 
     def send_command(self, command):
         epdconfig.digital_write(self.dc_pin, 0)
@@ -82,14 +88,19 @@ class EPD:
         epdconfig.SPI.writebytes2(data)
         epdconfig.digital_write(self.cs_pin, 1)
 
-    def ReadBusy(self):
+    def ReadBusy(self, timeout_s=15.0):
         logger.debug("e-Paper busy")
+        deadline = time.monotonic() + timeout_s
         self.send_command(0x71)
         busy = epdconfig.digital_read(self.busy_pin)
-        while(busy == 0):
+        while busy == 0:
+            if time.monotonic() >= deadline:
+                logger.warning("e-Paper ReadBusy timeout after %.1fs", timeout_s)
+                break
+            epdconfig.delay_ms(5)
             self.send_command(0x71)
             busy = epdconfig.digital_read(self.busy_pin)
-        epdconfig.delay_ms(20)
+        epdconfig.delay_ms(5)
         logger.debug("e-Paper busy release")
         
     def init(self):
@@ -111,7 +122,7 @@ class EPD:
         self.send_data(0x17)		#VDL=-15V
 
         self.send_command(0x04) #POWER ON
-        epdconfig.delay_ms(100)
+        epdconfig.delay_ms(20)
         self.ReadBusy()
 
         self.send_command(0X00)			#PANNEL SETTING
@@ -162,7 +173,7 @@ class EPD:
         # self.send_data(0x03)
 
         self.send_command(0x04) #POWER ON
-        epdconfig.delay_ms(100) 
+        epdconfig.delay_ms(20)
         self.ReadBusy()        #waiting for the electronic paper IC to release the idle signal
 
         #Enhanced display drive(Add 0x06 command)
@@ -190,7 +201,7 @@ class EPD:
         self.send_data(0x1F)   #KW-3f   KWR-2F	BWROTP 0f	BWOTP 1f
 
         self.send_command(0x04) #POWER ON
-        epdconfig.delay_ms(100) 
+        epdconfig.delay_ms(20)
         self.ReadBusy()        #waiting for the electronic paper IC to release the idle signal
 
         self.send_command(0xE0)
@@ -216,7 +227,7 @@ class EPD:
         self.send_data(0x07)
 
         self.send_command(0x04) #POWER ON
-        epdconfig.delay_ms(100) 
+        epdconfig.delay_ms(20)
         self.ReadBusy()        #waiting for the electronic paper IC to release the idle signal
 
         #Enhanced display drive(Add 0x06 command)
@@ -234,25 +245,26 @@ class EPD:
         # EPD hardware init end
         return 0
 
-    def getbuffer(self, image):
+    def getbuffer_raw(self, image):
+        """Convert PIL image to raw 1-bit bytes (PIL polarity: 1=white, 0=black)."""
         img = image
         imwidth, imheight = img.size
-        if(imwidth == self.width and imheight == self.height):
-            img = img.convert('1')
-        elif(imwidth == self.height and imheight == self.width):
-            # image has correct dimensions, but needs to be rotated
-            img = img.rotate(90, expand=True).convert('1')
+        if imwidth == self.width and imheight == self.height:
+            if img.mode != '1':
+                img = img.convert('1')
+        elif imwidth == self.height and imheight == self.width:
+            img = img.rotate(90, expand=True)
+            if img.mode != '1':
+                img = img.convert('1')
         else:
             logger.warning("Wrong image dimensions: must be " + str(self.width) + "x" + str(self.height))
-            # return a blank buffer
-            return [0x00] * (int(self.width/8) * self.height)
+            return _CLEAR_OLD
+        return img.tobytes('raw')
 
-        buf = bytearray(img.tobytes('raw'))
-        # The bytes need to be inverted, because in the PIL world 0=black and 1=white, but
-        # in the e-paper world 0=white and 1=black.
-        for i in range(len(buf)):
-            buf[i] ^= 0xFF
-        return buf
+    def getbuffer(self, image):
+        raw = self.getbuffer_raw(image)
+        # Invert in C via bytes.translate (PIL 1=white/0=black -> EPD 0=white/1=black)
+        return raw.translate(_INV_TABLE)
     
     def getbuffer_4Gray(self, image):
         # logger.debug("bufsiz = ",int(self.width/8) * self.height)
@@ -290,80 +302,81 @@ class EPD:
                         buf[int((newx + (newy * self.width))/4)] = ((pixels[x, y-3]&0xc0) | (pixels[x, y-2]&0xc0)>>2 | (pixels[x, y-1]&0xc0)>>4 | (pixels[x, y]&0xc0)>>6) 
         return buf
 
-    def display(self, image):
-        if(self.width % 8 == 0):
-            Width = self.width // 8
-        else:
-            Width = self.width // 8 +1
-        Height = self.height
-        image1 = [0xFF] * int(self.width * self.height / 8)
-        for j in range(Height):
-                for i in range(Width):
-                    image1[i + j * Width] = ~image[i + j * Width]
+    def display_raw(self, raw_bytes):
+        """Full/fast refresh directly from PIL 1-bit raw bytes (1=white, 0=black)."""
+        inv_bytes = raw_bytes.translate(_INV_TABLE)
         self.send_command(0x10)
-        self.send_data2(image1)
+        self.send_data2(raw_bytes)
 
         self.send_command(0x13)
-        self.send_data2(image)
+        self.send_data2(inv_bytes)
 
         self.send_command(0x12)
-        epdconfig.delay_ms(100)
+        epdconfig.delay_ms(15)
+        self.ReadBusy()
+
+    def display(self, image):
+        img_bytes = image if isinstance(image, (bytes, bytearray)) else bytes(x & 0xFF for x in image)
+        inv_bytes = img_bytes.translate(_INV_TABLE)
+        self.send_command(0x10)
+        self.send_data2(inv_bytes)
+
+        self.send_command(0x13)
+        self.send_data2(img_bytes)
+
+        self.send_command(0x12)
+        epdconfig.delay_ms(15)
         self.ReadBusy()
 
     def Clear(self):
         self.send_command(0x10)
-        self.send_data2([0xFF] * int(self.width * self.height / 8))
+        self.send_data2(_CLEAR_OLD)
         self.send_command(0x13)
-        self.send_data2([0x00] * int(self.width * self.height / 8))
+        self.send_data2(_CLEAR_NEW)
 
         self.send_command(0x12)
-        epdconfig.delay_ms(100)
+        epdconfig.delay_ms(15)
         self.ReadBusy()
 
-    def display_Partial(self, Image, Xstart, Ystart, Xend, Yend):
-        if((Xstart % 8 + Xend % 8 == 8 & Xstart % 8 > Xend % 8) | Xstart % 8 + Xend % 8 == 0 | (Xend - Xstart)%8 == 0):
-            Xstart = Xstart // 8 * 8
-            Xend = Xend // 8 * 8
-        else:
-            Xstart = Xstart // 8 * 8
-            if Xend % 8 == 0:
-                Xend = Xend // 8 * 8
-            else:
-                Xend = Xend // 8 * 8 + 1
-                
-        Width = (Xend - Xstart) // 8
-        Height = Yend - Ystart
-	
+    def display_partial_raw(self, raw_bytes, Xstart=0, Ystart=0, Xend=EPD_WIDTH, Yend=EPD_HEIGHT):
+        """Partial refresh directly from PIL 1-bit raw bytes (1=white, 0=black) with zero inversion."""
+        Xstart = (Xstart // 8) * 8
+        if Xend % 8 != 0:
+            Xend = ((Xend // 8) + 1) * 8
+        Xend = min(Xend, self.width)
+        Yend = min(Yend, self.height)
+
         self.send_command(0x50)
         self.send_data(0xA9)
         self.send_data(0x07)
 
         self.send_command(0x91)		#This command makes the display enter partial mode
         self.send_command(0x90)		#resolution setting
-        self.send_data (Xstart//256)
-        self.send_data (Xstart%256)   #x-start    
+        self.send_data(Xstart >> 8)
+        self.send_data(Xstart & 0xFF)   #x-start
 
-        self.send_data ((Xend-1)//256)		
-        self.send_data ((Xend-1)%256)  #x-end	
+        self.send_data((Xend - 1) >> 8)
+        self.send_data((Xend - 1) & 0xFF)  #x-end
 
-        self.send_data (Ystart//256)  #
-        self.send_data (Ystart%256)   #y-start    
+        self.send_data(Ystart >> 8)
+        self.send_data(Ystart & 0xFF)   #y-start
 
-        self.send_data ((Yend-1)//256)		
-        self.send_data ((Yend-1)%256)  #y-end
-        self.send_data (0x01)
-
-        image1 = [0xFF] * int(self.width * self.height / 8)
-        for j in range(Height):
-                for i in range(Width):
-                    image1[i + j * Width] = ~Image[i + j * Width]
+        self.send_data((Yend - 1) >> 8)
+        self.send_data((Yend - 1) & 0xFF)  #y-end
+        self.send_data(0x01)
 
         self.send_command(0x13)   #Write Black and White image to RAM
-        self.send_data2(image1)
+        self.send_data2(raw_bytes)
 
         self.send_command(0x12)
-        epdconfig.delay_ms(100)
+        epdconfig.delay_ms(15)
         self.ReadBusy()
+
+    def display_Partial(self, Image, Xstart, Ystart, Xend, Yend):
+        img_bytes = Image if isinstance(Image, (bytes, bytearray)) else bytes(x & 0xFF for x in Image)
+        expected_len = ((Xend - Xstart) // 8) * (Yend - Ystart)
+        raw_bytes = img_bytes[:expected_len].translate(_INV_TABLE)
+        self.display_partial_raw(raw_bytes, Xstart, Ystart, Xend, Yend)
 
     def display_4Gray(self, image):
         self.send_command(0x10)
@@ -434,7 +447,7 @@ class EPD:
         epdconfig.delay_ms(100)
         self.ReadBusy()
 
-    def sleep(self):
+    def sleep(self, delay_ms=20):
         self.send_command(0x50)
         self.send_data(0XF7)
         
@@ -444,6 +457,7 @@ class EPD:
         self.send_command(0x07) # DEEP_SLEEP
         self.send_data(0XA5)
         
-        epdconfig.delay_ms(2000)
+        if delay_ms > 0:
+            epdconfig.delay_ms(delay_ms)
         epdconfig.module_exit()
 ### END OF FILE ###
